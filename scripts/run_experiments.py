@@ -73,24 +73,27 @@ def load_models_from_config(cfg: Dict[str, Any]) -> Tuple[torch.nn.Module, torch
     attn_impl = "eager" if cfg.get("debug", False) else m_cfg.get("attn_implementation", "sdpa")
 
     print(f"Loading target model: {target_name} ({dtype}, device={device}, attn={attn_impl})")
-    target_model = AutoModelForCausalLM.from_pretrained(
-        target_name,
-        torch_dtype=dtype,
-        attn_implementation=attn_impl,
-        trust_remote_code=trust_remote,
-    ).to(device)
+    load_kwargs: Dict[str, Any] = {
+        "torch_dtype": dtype,
+        "attn_implementation": attn_impl,
+        "trust_remote_code": trust_remote,
+        "low_cpu_mem_usage": True,
+    }
+    if device.type == "cuda":
+        load_kwargs["device_map"] = "cuda"
+
+    target_model = AutoModelForCausalLM.from_pretrained(target_name, **load_kwargs)
+    if device.type != "cuda":
+        target_model = target_model.to(device)
     target_model.eval()
 
     if draft_name == target_name:
         draft_model = target_model
     else:
         print(f"Loading draft model: {draft_name} ({dtype}, device={device})")
-        draft_model = AutoModelForCausalLM.from_pretrained(
-            draft_name,
-            torch_dtype=dtype,
-            attn_implementation=attn_impl,
-            trust_remote_code=trust_remote,
-        ).to(device)
+        draft_model = AutoModelForCausalLM.from_pretrained(draft_name, **load_kwargs)
+        if device.type != "cuda":
+            draft_model = draft_model.to(device)
         draft_model.eval()
 
     return target_model, draft_model, tokenizer
@@ -136,6 +139,13 @@ def main() -> None:
     parser.add_argument("--skip-perplexity", action="store_true", help="Skip WikiText-2 perplexity eval.")
     parser.add_argument("--skip-niah", action="store_true", help="Skip Needle-in-a-Haystack eval.")
     parser.add_argument("--plot-only", action="store_true", help="Only regenerate plots from existing logs.")
+    parser.add_argument(
+        "--seeds",
+        nargs="+",
+        type=int,
+        default=None,
+        help="Random seeds for multi-seed benchmarking (e.g., --seeds 42 123 456).",
+    )
     args = parser.parse_args()
 
     cfg: Dict[str, Any] = yaml.safe_load(args.config.read_text(encoding="utf-8"))
@@ -153,25 +163,37 @@ def main() -> None:
         print(f"Generated {len(plots)} plots in {output_dir / 'plots'}")
         return
 
+    seeds: List[int] = args.seeds if args.seeds is not None else [int(cfg.get("seed", 42))]
     baselines: List[str] = args.baselines if args.baselines is not None else list(cfg.get("baselines", BASELINE_NAMES))
     target_model, draft_model, tokenizer = load_models_from_config(cfg)
 
-    print(f"\n=== Running Latency/VRAM/Acceptance Benchmarks ({baselines}) ===")
-    results = run_benchmark_suite(
-        target_model=target_model,
-        draft_model=draft_model,
-        tokenizer=tokenizer,
-        cfg=cfg,
-        baselines=baselines,
-        progress_callback=lambda r: print(
-            f"  [ctx={r.context_length:5d} | {r.baseline:21s}] "
-            f"TPS={r.tokens_per_sec:6.2f} | ITL={r.itl_ms:7.2f}ms | "
-            f"KV={r.kv_cache_mb:6.3f}MB ({r.compression_ratio:4.2f}x) | "
-            f"alpha={r.acceptance_rate:.3f} | KL={r.mean_kl_divergence:.4f} | k={r.mean_lookahead_k:.2f}"
-        ),
-    )
+    print(f"\n=== Running Latency/VRAM/Acceptance Benchmarks (baselines={baselines}, seeds={seeds}) ===")
+    results = []
+    for seed in seeds:
+        torch.manual_seed(seed)
+        results.extend(
+            run_benchmark_suite(
+                target_model=target_model,
+                draft_model=draft_model,
+                tokenizer=tokenizer,
+                cfg=cfg,
+                baselines=baselines,
+                seed=seed,
+                progress_callback=lambda r: print(
+                    f"  [seed={r.seed} | ctx={r.context_length:5d} | {r.baseline:21s}] "
+                    f"TPS={r.tokens_per_sec:6.2f} | ITL={r.itl_ms:7.2f}ms | "
+                    f"KV={r.kv_cache_mb:6.3f}MB ({r.compression_ratio:4.2f}x) | "
+                    f"alpha={r.acceptance_rate:.3f} | KL={r.mean_kl_divergence:.4f} | k={r.mean_lookahead_k:.2f}"
+                ),
+            )
+        )
     json_path, csv_path = save_benchmark_results(results, output_dir)
-    print(f"Saved benchmark metrics to {json_path} and {csv_path}")
+    tables_dir = REPO_ROOT / "results" / "tables"
+    tables_dir.mkdir(parents=True, exist_ok=True)
+    exp_name = cfg.get("experiment_name", output_dir.name)
+    table_copy = tables_dir / f"{exp_name}_summary.csv"
+    table_copy.write_text(csv_path.read_text(encoding="utf-8"), encoding="utf-8")
+    print(f"Saved benchmark metrics to {json_path}, {csv_path}, and {table_copy}")
 
     if not args.skip_perplexity:
         print("\n=== Running WikiText-2 Perplexity Evaluation ===")

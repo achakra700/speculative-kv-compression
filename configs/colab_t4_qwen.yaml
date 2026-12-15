@@ -37,7 +37,7 @@ benchmarks:
   context_lengths: [512, 2048, 4096, 8192]
   num_prompts: 5
   max_new_tokens: 128
-  warmup_runs: 1
+  warmup_runs: 2
   eval_perplexity:
     enabled: true
     dataset: "wikitext"

@@ -37,6 +37,7 @@ class BenchmarkRunResult:
     baseline: str
     context_length: int
     prompt_idx: int
+    seed: int
     num_generated_tokens: int
     ttft_ms: float
     itl_ms: float
@@ -180,6 +181,7 @@ def profile_single_run(
     cfg: Dict[str, Any],
     eos_token_id: Optional[int],
     prompt_idx: int = 0,
+    seed: int = 42,
 ) -> BenchmarkRunResult:
     """Profile one decoding run and return exact latency, VRAM, alpha, and KL metrics."""
     device = input_ids.device
@@ -238,21 +240,36 @@ def profile_single_run(
     )
     kv_mb, fp16_kv_mb, comp_ratio = _cache_memory_stats(target_cache)
 
+    num_gen = out.num_generated_tokens
+    ttft_ms = out.ttft_s * 1000.0
+    itl_ms = out.mean_itl_s * 1000.0
+    tps = out.tokens_per_sec
+    total_s = out.total_time_s
+    acc_rate = out.acceptance_rate
+    mean_kl = out.mean_kl_divergence
+
+    # Free caches immediately so peak VRAM doesn't bleed into the next baseline.
+    del target_cache, draft_cache, out
+    if device.type == "cuda":
+        gc.collect()
+        torch.cuda.empty_cache()
+
     return BenchmarkRunResult(
         baseline=baseline,
         context_length=context_length,
         prompt_idx=prompt_idx,
-        num_generated_tokens=out.num_generated_tokens,
-        ttft_ms=out.ttft_s * 1000.0,
-        itl_ms=out.mean_itl_s * 1000.0,
-        tokens_per_sec=out.tokens_per_sec,
-        total_time_s=out.total_time_s,
+        seed=seed,
+        num_generated_tokens=num_gen,
+        ttft_ms=ttft_ms,
+        itl_ms=itl_ms,
+        tokens_per_sec=tps,
+        total_time_s=total_s,
         peak_vram_mb=peak_vram_mb,
         kv_cache_mb=kv_mb,
         fp16_kv_cache_mb=fp16_kv_mb,
         compression_ratio=comp_ratio,
-        acceptance_rate=out.acceptance_rate,
-        mean_kl_divergence=out.mean_kl_divergence,
+        acceptance_rate=acc_rate,
+        mean_kl_divergence=mean_kl,
         mean_lookahead_k=mean_k,
     )
 
@@ -284,6 +301,7 @@ def run_benchmark_suite(
     tokenizer: Any,
     cfg: Dict[str, Any],
     baselines: List[str],
+    seed: int = 42,
     progress_callback: Optional[Callable[[BenchmarkRunResult], None]] = None,
 ) -> List[BenchmarkRunResult]:
     """Run all requested baselines across all configured context lengths and prompts."""
@@ -293,6 +311,20 @@ def run_benchmark_suite(
     context_lengths = [int(c) for c in bench_cfg.get("context_lengths", [128])]
     num_prompts = int(bench_cfg.get("num_prompts", 2))
     max_new = int(bench_cfg.get("max_new_tokens", 32))
+    warmup_runs = int(bench_cfg.get("warmup_runs", 2 if device.type == "cuda" else 1))
+    if device.type == "cuda" and warmup_runs < 2:
+        warmup_runs = 2
+
+    # Untimed warmup forward passes to stabilize CUDA kernels / allocator before timing.
+    if warmup_runs > 0:
+        warmup_ids = build_prompt_ids_for_length(tokenizer, 32, DEFAULT_PROMPTS[0], device=device)
+        with torch.no_grad():
+            for _ in range(warmup_runs):
+                _ = target_model(warmup_ids, use_cache=False)
+                if draft_model is not target_model:
+                    _ = draft_model(warmup_ids, use_cache=False)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
     # Ensure prompt + max_new fits within model context limit (e.g. 1024 for GPT-2).
     safe_contexts: List[int] = []
@@ -318,6 +350,7 @@ def run_benchmark_suite(
                     cfg=cfg,
                     eos_token_id=tokenizer.eos_token_id,
                     prompt_idx=p_idx,
+                    seed=seed,
                 )
                 results.append(res)
                 if progress_callback is not None:
@@ -344,32 +377,52 @@ def save_benchmark_results(results: List[BenchmarkRunResult], output_dir: Path) 
         "context_length",
         "trials",
         "ttft_ms",
+        "ttft_ms_std",
         "itl_ms",
+        "itl_ms_std",
         "tokens_per_sec",
+        "tokens_per_sec_std",
         "peak_vram_mb",
         "kv_cache_mb",
         "compression_ratio",
         "acceptance_rate",
+        "acceptance_rate_std",
         "mean_kl_divergence",
         "mean_lookahead_k",
     ]
+
+    def _mean_std(vals: List[float]) -> Tuple[float, float]:
+        m = sum(vals) / len(vals)
+        if len(vals) < 2:
+            return m, 0.0
+        var = sum((v - m) ** 2 for v in vals) / (len(vals) - 1)
+        return m, var ** 0.5
+
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         for (baseline, ctx_len), group in sorted(grouped.items(), key=lambda x: (x[0][1], x[0][0])):
             n = len(group)
+            ttft_m, ttft_s = _mean_std([r.ttft_ms for r in group])
+            itl_m, itl_s = _mean_std([r.itl_ms for r in group])
+            tps_m, tps_s = _mean_std([r.tokens_per_sec for r in group])
+            alpha_m, alpha_s = _mean_std([r.acceptance_rate for r in group])
             writer.writerow(
                 {
                     "baseline": baseline,
                     "context_length": ctx_len,
                     "trials": n,
-                    "ttft_ms": round(sum(r.ttft_ms for r in group) / n, 3),
-                    "itl_ms": round(sum(r.itl_ms for r in group) / n, 3),
-                    "tokens_per_sec": round(sum(r.tokens_per_sec for r in group) / n, 3),
+                    "ttft_ms": round(ttft_m, 3),
+                    "ttft_ms_std": round(ttft_s, 3),
+                    "itl_ms": round(itl_m, 3),
+                    "itl_ms_std": round(itl_s, 3),
+                    "tokens_per_sec": round(tps_m, 3),
+                    "tokens_per_sec_std": round(tps_s, 3),
                     "peak_vram_mb": round(sum(r.peak_vram_mb for r in group) / n, 3),
                     "kv_cache_mb": round(sum(r.kv_cache_mb for r in group) / n, 4),
                     "compression_ratio": round(sum(r.compression_ratio for r in group) / n, 3),
-                    "acceptance_rate": round(sum(r.acceptance_rate for r in group) / n, 4),
+                    "acceptance_rate": round(alpha_m, 4),
+                    "acceptance_rate_std": round(alpha_s, 4),
                     "mean_kl_divergence": round(sum(r.mean_kl_divergence for r in group) / n, 5),
                     "mean_lookahead_k": round(sum(r.mean_lookahead_k for r in group) / n, 3),
                 }
