@@ -1,0 +1,60 @@
+# Production Colab GPU (T4 16GB / L4 24GB) Configuration
+experiment_name: "colab_t4_qwen"
+seed: 42
+debug: false
+
+models:
+  draft_model: "Qwen/Qwen2.5-0.5B"
+  target_model: "Qwen/Qwen2.5-3B"
+  device: "cuda"
+  dtype: "float16" # Use bfloat16 on L4 / Ampere+ GPUs if desired
+  trust_remote_code: true
+
+speculative:
+  gamma: 5
+  temperature: 0.0
+  top_p: 1.0
+  max_new_tokens: 128
+  adaptive_lookahead:
+    k_min: 1
+    k_max: 8
+    k_init: 5
+    entropy_low: 0.8
+    entropy_high: 2.5
+    kl_threshold: 0.2
+    ema_decay: 0.25
+
+kv_cache:
+  quant_bits: 4
+  per_channel_axis: "channel"
+  sink_tokens: 4
+  window_size: 256
+  heavy_hitter_k: 256
+  score_decay: 0.98
+  eviction_budget: 516
+
+benchmarks:
+  context_lengths: [512, 2048, 4096, 8192]
+  num_prompts: 5
+  max_new_tokens: 128
+  warmup_runs: 1
+  eval_perplexity:
+    enabled: true
+    dataset: "wikitext"
+    dataset_config: "wikitext-2-raw-v1"
+    max_samples: 20
+    max_length: 1024
+    stride: 512
+  niah:
+    enabled: true
+    context_lengths: [2048, 8192, 16384]
+    num_trials: 5
+    max_new_tokens: 24
+
+baselines:
+  - "baseline_ar"
+  - "spec_fp16"
+  - "spec_compressed_kv"
+  - "spec_adaptive_hybrid"
+
+output_dir: "results/colab_t4_qwen"

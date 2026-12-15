@@ -1,0 +1,60 @@
+# Local CPU / Small-GPU Debug Configuration
+experiment_name: "debug_cpu"
+seed: 42
+debug: true
+
+models:
+  draft_model: "gpt2"
+  target_model: "gpt2"
+  device: "cpu"
+  dtype: "float32"
+  trust_remote_code: false
+
+speculative:
+  gamma: 4
+  temperature: 0.0
+  top_p: 1.0
+  max_new_tokens: 32
+  adaptive_lookahead:
+    k_min: 1
+    k_max: 6
+    k_init: 4
+    entropy_low: 0.75
+    entropy_high: 2.25
+    kl_threshold: 0.25
+    ema_decay: 0.3
+
+kv_cache:
+  quant_bits: 4
+  per_channel_axis: "channel"
+  sink_tokens: 4
+  window_size: 32
+  heavy_hitter_k: 16
+  score_decay: 0.95
+  eviction_budget: 52
+
+benchmarks:
+  context_lengths: [64, 128, 256]
+  num_prompts: 2
+  max_new_tokens: 32
+  warmup_runs: 1
+  eval_perplexity:
+    enabled: true
+    dataset: "wikitext"
+    dataset_config: "wikitext-2-raw-v1"
+    max_samples: 2
+    max_length: 128
+    stride: 64
+  niah:
+    enabled: true
+    context_lengths: [128, 256, 512]
+    num_trials: 2
+    max_new_tokens: 16
+
+baselines:
+  - "baseline_ar"
+  - "spec_fp16"
+  - "spec_compressed_kv"
+  - "spec_adaptive_hybrid"
+
+output_dir: "results/debug_cpu"
