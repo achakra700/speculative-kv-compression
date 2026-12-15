@@ -11,6 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from src.benchmarks.profiler import create_caches_for_baseline
+from src.kv_cache.sparse_eviction import SparseEvictionCache, attach_snapkv_hooks, remove_snapkv_hooks
 from src.speculative.rejection_sampling import (
     _commit_cache,
     _forward_with_cache,
@@ -81,7 +82,7 @@ def evaluate_perplexity(
 
     device = next(target_model.parameters()).device
     max_pos = getattr(target_model.config, "max_position_embeddings", 32768)
-    max_length = min(int(ppl_cfg.get("max_length", 512)), max_pos)
+    max_length = min(int(ppl_cfg.get("max_length", 2048)), max_pos)
     max_samples = int(ppl_cfg.get("max_samples", 5))
     dataset_name = ppl_cfg.get("dataset", "wikitext")
     dataset_config = ppl_cfg.get("dataset_config", "wikitext-2-raw-v1")
@@ -108,32 +109,38 @@ def evaluate_perplexity(
         for win in windows:
             if win.shape[1] < 2:
                 continue
-            target_cache, _, _, need_attn = create_caches_for_baseline(baseline, cfg)
-            attn_impl = getattr(getattr(target_model, "config", None), "_attn_implementation", "eager")
-            use_attn = need_attn and attn_impl == "eager" and win.shape[1] <= 2048
-
-            # Evaluate token-by-token / chunked next-token prediction with active cache eviction/quantization.
-            chunk_sz = 64 if hasattr(target_cache, "commit") or hasattr(target_cache, "memory_bytes") else win.shape[1] - 1
-            seq_len = win.shape[1]
-            for start in range(0, seq_len - 1, chunk_sz):
-                end = min(start + chunk_sz, seq_len - 1)
-                inp = win[:, start:end]
-                lbl = win[:, start + 1 : end + 1]
-                out, target_cache = _forward_with_cache(
-                    target_model,
-                    inp,
-                    cache=target_cache,
-                    output_attentions=use_attn,
-                )
-                _commit_cache(target_cache, getattr(out, "attentions", None))
-                logits = out.logits.float()
-                loss = F.cross_entropy(
-                    logits.view(-1, logits.size(-1)),
-                    lbl.reshape(-1),
-                    reduction="sum",
-                )
-                total_nll += float(loss.item())
-                total_tok += lbl.numel()
+            target_cache, _, _, _ = create_caches_for_baseline(baseline, cfg)
+            hooks = (
+                attach_snapkv_hooks(target_model, target_cache, obs_window=cfg.get("kv_cache", {}).get("obs_window", 32))
+                if isinstance(target_cache, SparseEvictionCache)
+                else []
+            )
+            try:
+                # Evaluate in 2 chunks: first chunk compresses/quantizes prompt, second tests compressed KV.
+                seq_len = win.shape[1]
+                split = max(1, (seq_len - 1) // 2)
+                for start, end in ((0, split), (split, seq_len - 1)):
+                    if start >= end:
+                        continue
+                    inp = win[:, start:end]
+                    lbl = win[:, start + 1 : end + 1]
+                    out, target_cache = _forward_with_cache(
+                        target_model,
+                        inp,
+                        cache=target_cache,
+                        output_attentions=False,
+                    )
+                    _commit_cache(target_cache, None)
+                    logits = out.logits.float()
+                    loss = F.cross_entropy(
+                        logits.view(-1, logits.size(-1)),
+                        lbl.reshape(-1),
+                        reduction="sum",
+                    )
+                    total_nll += float(loss.item())
+                    total_tok += lbl.numel()
+            finally:
+                remove_snapkv_hooks(hooks)
 
             if hasattr(target_cache, "compression_ratio"):
                 ratios.append(float(target_cache.compression_ratio()))

@@ -45,9 +45,9 @@ benchmarks:
     enabled: true
     dataset: "wikitext"
     dataset_config: "wikitext-2-raw-v1"
-    max_samples: 20
-    max_length: 1024
-    stride: 512
+    max_samples: 10
+    max_length: 2048
+    stride: 1024
   niah:
     enabled: true
     context_lengths: [2048, 8192, 16384]

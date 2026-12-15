@@ -16,6 +16,7 @@ from functools import partial
 from typing import Any, List, Optional, Tuple
 
 import torch
+import torch.nn.functional as F
 from transformers.cache_utils import Cache, CacheLayerMixin
 
 from src.kv_cache.quantized_cache import dequantize_int4_symmetric, quantize_int4_symmetric
@@ -207,7 +208,7 @@ class SparseEvictionLayer(CacheLayerMixin):
         layer_attention: Optional[torch.Tensor],
     ) -> torch.Tensor:
         total_len = all_k.shape[-2]
-        # 1. SnapKV observation-window scoring (Q_obs @ K^T) with GQA head-repeat.
+        # 1. SnapKV observation-window scoring (Q_obs @ K^T) with GQA head-repeat + 1D avg pooling.
         if self._obs_queries is not None:
             q_obs = self._obs_queries  # (B, H_q, obs_len, D)
             self._obs_queries = None
@@ -217,7 +218,10 @@ class SparseEvictionLayer(CacheLayerMixin):
             scale = 1.0 / math.sqrt(float(all_k.shape[-1]))
             attn_logits = torch.matmul(q_obs.float(), k_rep.float().transpose(-2, -1)) * scale
             attn_probs = torch.softmax(attn_logits, dim=-1)
-            return attn_probs.sum(dim=-2).mean(dim=(0, 1)).to(self.device)
+            # Pool across key positions per head so contiguous spans (e.g. passkeys) stay intact.
+            per_head = attn_probs.sum(dim=-2).mean(dim=0, keepdim=True)  # (1, H_q, total_len)
+            pooled = F.avg_pool1d(per_head, kernel_size=7, stride=1, padding=3)
+            return pooled.mean(dim=1).squeeze(0).to(self.device)
 
         # 2. Explicit attention map fallback (used by unit tests).
         if layer_attention is not None:
@@ -225,8 +229,10 @@ class SparseEvictionLayer(CacheLayerMixin):
             q_take = max(1, min(stage_len if stage_len > 0 else layer_attention.shape[-2], layer_attention.shape[-2]))
             q_start = max(0, q_take - self.obs_window)
             attn_slice = layer_attention[:, :, q_start:q_take, :kv_take].float()
+            per_head = attn_slice.sum(dim=-2).mean(dim=0, keepdim=True)
+            pooled = F.avg_pool1d(per_head, kernel_size=7, stride=1, padding=3)
             scores = torch.zeros(total_len, device=self.device, dtype=torch.float32)
-            scores[:kv_take] = attn_slice.sum(dim=-2).mean(dim=(0, 1)).to(self.device)
+            scores[:kv_take] = pooled.mean(dim=1).squeeze(0).to(self.device)
             return scores
 
         # 3. Lightweight key-norm fallback.

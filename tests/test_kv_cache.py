@@ -89,12 +89,9 @@ def test_sparse_eviction_budget_sinks_and_heavy_hitters() -> None:
     v = torch.randn(1, 4, 32, 64, dtype=torch.float16)
     cache.update(k, v, layer_idx=0)
 
-    # Synthesize attention map giving high mass to positions 10 and 15 (middle region).
+    # Synthesize attention map giving high mass to contiguous span 10..13 (middle region).
     attn = torch.zeros(1, 4, 32, 32, dtype=torch.float32)
-    attn[:, :, :, 10] = 5.0
-    attn[:, :, :, 15] = 4.0
-    attn[:, :, :, 7] = 3.0
-    attn[:, :, :, 20] = 2.0
+    attn[:, :, :, 10:14] = 5.0
     cache.commit(attentions=(attn,))
 
     layer = cache.layers[0]
@@ -108,8 +105,8 @@ def test_sparse_eviction_budget_sinks_and_heavy_hitters() -> None:
     # Last 8 window tokens (24..31) must be retained.
     for win_pos in range(24, 32):
         assert win_pos in retained
-    # Top-4 Heavy Hitters (7, 10, 15, 20) must be retained.
-    for hh_pos in (7, 10, 15, 20):
+    # Top-4 Heavy Hitters (10..13) must be retained.
+    for hh_pos in (10, 11, 12, 13):
         assert hh_pos in retained
     assert layer._hp_keys.dtype == torch.float16
     assert layer._q_k_packed.dtype == torch.uint8

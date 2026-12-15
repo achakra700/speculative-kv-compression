@@ -257,10 +257,15 @@ def _forward_with_cache(
     cache: Any,
     output_attentions: bool = False,
 ) -> Tuple[Any, Any]:
-    """Call ``model.forward`` seamlessly on both transformers 4.x (past_key_values) and 5.x (cache)."""
+    """Call ``model.forward`` with explicit uncompressed ``position_ids`` across transformers 4.x/5.x."""
     sig = inspect.signature(model.forward)
+    past_len = cache.get_seq_length() if (cache is not None and hasattr(cache, "get_seq_length")) else 0
+    position_ids = torch.arange(
+        past_len, past_len + input_ids.shape[1], device=input_ids.device, dtype=torch.long
+    ).unsqueeze(0)
     kwargs: Dict[str, Any] = {
         "input_ids": input_ids,
+        "position_ids": position_ids,
         "use_cache": True,
         "output_attentions": output_attentions,
     }
