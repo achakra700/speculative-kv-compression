@@ -68,9 +68,8 @@ def load_models_from_config(cfg: Dict[str, Any]) -> Tuple[torch.nn.Module, torch
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token_id = tokenizer.eos_token_id
 
-    # Use eager attention for small/debug runs so exact attention weights populate Heavy-Hitter scores;
-    # for large GPU models (e.g. Qwen2.5-7B at 8k-16k), SDPA keeps prefill memory bounded.
-    attn_impl = "eager" if cfg.get("debug", False) else m_cfg.get("attn_implementation", "sdpa")
+    # Use fast SDPA kernels for both draft and target models (no O(N^2) eager prefill).
+    attn_impl = m_cfg.get("attn_implementation", "sdpa")
 
     print(f"Loading target model: {target_name} ({dtype}, device={device}, attn={attn_impl})")
     load_kwargs: Dict[str, Any] = {

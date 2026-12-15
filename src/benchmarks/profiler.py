@@ -13,7 +13,7 @@ import torch
 from transformers import DynamicCache
 
 from src.kv_cache.quantized_cache import QuantizedKVCache
-from src.kv_cache.sparse_eviction import SparseEvictionCache
+from src.kv_cache.sparse_eviction import SparseEvictionCache, attach_snapkv_hooks, remove_snapkv_hooks
 from src.speculative.adaptive_lookahead import AdaptiveLookaheadController
 from src.speculative.rejection_sampling import (
     SpeculativeOutput,
@@ -117,11 +117,14 @@ def create_caches_for_baseline(
         return DynamicCache(), DynamicCache(), None, False
 
     if baseline == "spec_compressed_kv":
-        # Uniform INT4 quantized + sparse eviction target cache; INT4 quantized draft cache.
         target_cache = SparseEvictionCache(
             sink_tokens=kv_cfg.get("sink_tokens", 4),
-            window_size=kv_cfg.get("window_size", 256),
+            window_size=kv_cfg.get("window_size", 64),
             heavy_hitter_k=kv_cfg.get("heavy_hitter_k", 256),
+            keep_ratio=kv_cfg.get("keep_ratio", 0.30),
+            min_budget=kv_cfg.get("min_budget", 256),
+            hybrid_hh_fp16_ratio=kv_cfg.get("hybrid_hh_fp16_ratio", 0.15),
+            obs_window=kv_cfg.get("obs_window", 32),
             score_decay=kv_cfg.get("score_decay", 0.98),
             hybrid_fp16_heavy_hitters=False,
             per_channel_axis=kv_cfg.get("per_channel_axis", "channel"),
@@ -130,14 +133,17 @@ def create_caches_for_baseline(
             group_size=kv_cfg.get("group_size", 64),
             per_channel_axis=kv_cfg.get("per_channel_axis", "channel"),
         )
-        return target_cache, draft_cache, None, True
+        return target_cache, draft_cache, None, False
 
     if baseline == "spec_adaptive_hybrid":
-        # Hybrid FP16-HeavyHitter/Sink + INT4-Window target cache + Adaptive Lookahead k.
         target_cache = SparseEvictionCache(
             sink_tokens=kv_cfg.get("sink_tokens", 4),
-            window_size=kv_cfg.get("window_size", 256),
+            window_size=kv_cfg.get("window_size", 64),
             heavy_hitter_k=kv_cfg.get("heavy_hitter_k", 256),
+            keep_ratio=kv_cfg.get("keep_ratio", 0.30),
+            min_budget=kv_cfg.get("min_budget", 256),
+            hybrid_hh_fp16_ratio=kv_cfg.get("hybrid_hh_fp16_ratio", 0.15),
+            obs_window=kv_cfg.get("obs_window", 32),
             score_decay=kv_cfg.get("score_decay", 0.98),
             hybrid_fp16_heavy_hitters=True,
             per_channel_axis=kv_cfg.get("per_channel_axis", "channel"),
@@ -156,7 +162,7 @@ def create_caches_for_baseline(
             kl_threshold=la_cfg.get("kl_threshold", 0.25),
             ema_decay=la_cfg.get("ema_decay", 0.3),
         )
-        return target_cache, draft_cache, controller, True
+        return target_cache, draft_cache, controller, False
 
     raise ValueError(f"Unknown baseline '{baseline}'. Expected one of {BASELINE_NAMES}.")
 
@@ -197,41 +203,48 @@ def profile_single_run(
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(device)
 
-    target_cache, draft_cache, controller, need_attn = create_caches_for_baseline(baseline, cfg)
-    use_attn = _should_use_attentions(target_model, need_attn, context_length)
+    target_cache, draft_cache, controller, _ = create_caches_for_baseline(baseline, cfg)
+    hooks = (
+        attach_snapkv_hooks(target_model, target_cache, obs_window=cfg.get("kv_cache", {}).get("obs_window", 32))
+        if isinstance(target_cache, SparseEvictionCache)
+        else []
+    )
 
-    if baseline == "baseline_ar":
-        out: SpeculativeOutput = autoregressive_decode(
-            model=target_model,
-            input_ids=input_ids,
-            max_new_tokens=max_new_tokens,
-            temperature=temperature,
-            top_p=top_p,
-            eos_token_id=eos_token_id,
-            past_key_values=target_cache,
-            need_attentions=False,
-        )
-        mean_k = 0.0
-    else:
-        assert draft_model is not None
-        out = speculative_decode(
-            target_model=target_model,
-            draft_model=draft_model,
-            input_ids=input_ids,
-            max_new_tokens=max_new_tokens,
-            gamma=gamma,
-            temperature=temperature,
-            top_p=top_p,
-            eos_token_id=eos_token_id,
-            target_cache=target_cache,
-            draft_cache=draft_cache,
-            lookahead_policy=controller,
-            need_target_attentions=use_attn,
-        )
-        if controller is not None and controller.history:
-            mean_k = controller.summary()["mean_k"]
+    try:
+        if baseline == "baseline_ar":
+            out: SpeculativeOutput = autoregressive_decode(
+                model=target_model,
+                input_ids=input_ids,
+                max_new_tokens=max_new_tokens,
+                temperature=temperature,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                past_key_values=target_cache,
+                need_attentions=False,
+            )
+            mean_k = 0.0
         else:
-            mean_k = float(gamma)
+            assert draft_model is not None
+            out = speculative_decode(
+                target_model=target_model,
+                draft_model=draft_model,
+                input_ids=input_ids,
+                max_new_tokens=max_new_tokens,
+                gamma=gamma,
+                temperature=temperature,
+                top_p=top_p,
+                eos_token_id=eos_token_id,
+                target_cache=target_cache,
+                draft_cache=draft_cache,
+                lookahead_policy=controller,
+                need_target_attentions=False,
+            )
+            if controller is not None and controller.history:
+                mean_k = controller.summary()["mean_k"]
+            else:
+                mean_k = float(gamma)
+    finally:
+        remove_snapkv_hooks(hooks)
 
     peak_vram_mb = (
         float(torch.cuda.max_memory_allocated(device)) / (1024.0 * 1024.0)

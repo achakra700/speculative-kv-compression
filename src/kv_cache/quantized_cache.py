@@ -133,13 +133,12 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         self.orig_dim: int = 0
         self.seq_len: int = 0
 
-        # Frozen full chunks + active tail chunk: each entry is (packed_u8, scale, chunk_len).
+        # Frozen full chunks + active FP16 decode buffer (avoids re-quantizing every decode step).
         self._k_chunks: List[Tuple[torch.Tensor, torch.Tensor]] = []
         self._v_chunks: List[Tuple[torch.Tensor, torch.Tensor]] = []
-        # Keep tail chunk in float cache? No: store packed INT4 + scale even for tail,
-        # re-quantizing only the small tail chunk (<= group_size tokens) on append.
-        self._tail_k_fp: Optional[torch.Tensor] = None
-        self._tail_v_fp: Optional[torch.Tensor] = None
+        self._decode_k: Optional[torch.Tensor] = None
+        self._decode_v: Optional[torch.Tensor] = None
+        self._prompt_quantized: bool = False
 
     def lazy_initialization(self, key_states: torch.Tensor, value_states: torch.Tensor) -> None:
         self.device = key_states.device
@@ -148,47 +147,30 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         self.seq_len = 0
         self._k_chunks = []
         self._v_chunks = []
-        self._tail_k_fp = None
-        self._tail_v_fp = None
+        self._decode_k = None
+        self._decode_v = None
+        self._prompt_quantized = False
         self.is_initialized = True
 
-    def _quantize_tail_to_chunks(self, k_fp: torch.Tensor, v_fp: torch.Tensor) -> None:
-        """Append ``k_fp`` / ``v_fp`` into frozen packed chunks and an active tail chunk."""
-        if self._tail_k_fp is not None and self._tail_k_fp.shape[-2] > 0:
-            # Replace the previous partial tail chunk (it was always the last entry if partial).
-            if self._k_chunks and self._k_chunks[-1][0].shape[-2] < self.group_size:
-                self._k_chunks.pop()
-                self._v_chunks.pop()
-            k_cat = torch.cat([self._tail_k_fp, k_fp], dim=-2)
-            v_cat = torch.cat([self._tail_v_fp, v_fp], dim=-2)
-        else:
-            k_cat = k_fp
-            v_cat = v_fp
-
-        total = k_cat.shape[-2]
-        offset = 0
-        while offset < total:
+    def _quantize_prompt(self, k_fp: torch.Tensor, v_fp: torch.Tensor) -> None:
+        """Quantize prompt KV states once in chunks of ``group_size``."""
+        total = k_fp.shape[-2]
+        for offset in range(0, total, self.group_size):
             end = min(offset + self.group_size, total)
-            k_slice = k_cat[:, :, offset:end, :]
-            v_slice = v_cat[:, :, offset:end, :]
-            k_p, k_s, _ = quantize_int4_symmetric(k_slice, axis=self.per_channel_axis)
-            v_p, v_s, _ = quantize_int4_symmetric(v_slice, axis=self.per_channel_axis)
+            k_p, k_s, _ = quantize_int4_symmetric(k_fp[:, :, offset:end, :], axis=self.per_channel_axis)
+            v_p, v_s, _ = quantize_int4_symmetric(v_fp[:, :, offset:end, :], axis=self.per_channel_axis)
             self._k_chunks.append((k_p, k_s))
             self._v_chunks.append((v_p, v_s))
-            if end - offset < self.group_size:
-                # Reconstruct quantized tail so subsequent appends stay consistent with stored INT4.
-                self._tail_k_fp = dequantize_int4_symmetric(k_p, k_s, self.orig_dim, self.dtype)
-                self._tail_v_fp = dequantize_int4_symmetric(v_p, v_s, self.orig_dim, self.dtype)
-            else:
-                self._tail_k_fp = None
-                self._tail_v_fp = None
-            offset = end
+        self._prompt_quantized = True
 
     def _dequantize_all(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        if not self._k_chunks:
-            raise RuntimeError("QuantizedDynamicLayer has no cached chunks to dequantize.")
         k_list = [dequantize_int4_symmetric(p, s, self.orig_dim, self.dtype) for p, s in self._k_chunks]
         v_list = [dequantize_int4_symmetric(p, s, self.orig_dim, self.dtype) for p, s in self._v_chunks]
+        if self._decode_k is not None and self._decode_k.shape[-2] > 0:
+            k_list.append(self._decode_k)
+            v_list.append(self._decode_v)
+        if not k_list:
+            raise RuntimeError("QuantizedDynamicLayer has no cached chunks to dequantize.")
         return torch.cat(k_list, dim=-2), torch.cat(v_list, dim=-2)
 
     def update(
@@ -201,7 +183,16 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         if not self.is_initialized:
             self.lazy_initialization(key_states, value_states)
 
-        self._quantize_tail_to_chunks(key_states, value_states)
+        if not self._prompt_quantized:
+            self._quantize_prompt(key_states, value_states)
+        else:
+            if self._decode_k is None:
+                self._decode_k = key_states
+                self._decode_v = value_states
+            else:
+                self._decode_k = torch.cat([self._decode_k, key_states], dim=-2)
+                self._decode_v = torch.cat([self._decode_v, value_states], dim=-2)
+
         self.seq_len += key_states.shape[-2]
         return self._dequantize_all()
 
@@ -217,8 +208,9 @@ class QuantizedDynamicLayer(CacheLayerMixin):
     def reset(self) -> None:
         self._k_chunks = []
         self._v_chunks = []
-        self._tail_k_fp = None
-        self._tail_v_fp = None
+        self._decode_k = None
+        self._decode_v = None
+        self._prompt_quantized = False
         self.seq_len = 0
         self.is_initialized = False
 
@@ -233,17 +225,28 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         self.crop_to_length(keep)
 
     def crop_to_length(self, max_length: int) -> None:
-        """Trim cached quantized chunks to exact ``max_length`` tokens."""
+        """Trim cached quantized chunks and active decode buffer to ``max_length`` tokens."""
         if not self.is_initialized or max_length >= self.seq_len:
             return
         if max_length <= 0:
-            self._k_chunks = []
-            self._v_chunks = []
-            self._tail_k_fp = None
-            self._tail_v_fp = None
-            self.seq_len = 0
+            self.reset()
             return
 
+        # Fast path: rollback only touches the trailing FP16 decode buffer.
+        prompt_len = sum(kp.shape[-2] for kp, _ in self._k_chunks)
+        if max_length >= prompt_len and self._decode_k is not None:
+            keep_decode = max_length - prompt_len
+            if keep_decode == 0:
+                self._decode_k = None
+                self._decode_v = None
+            else:
+                self._decode_k = self._decode_k[:, :, :keep_decode, :]
+                self._decode_v = self._decode_v[:, :, :keep_decode, :]
+            self.seq_len = max_length
+            return
+
+        self._decode_k = None
+        self._decode_v = None
         new_k: List[Tuple[torch.Tensor, torch.Tensor]] = []
         new_v: List[Tuple[torch.Tensor, torch.Tensor]] = []
         remaining = max_length
@@ -263,21 +266,18 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         self._k_chunks = new_k
         self._v_chunks = new_v
         self.seq_len = max_length
-        if new_k and new_k[-1][0].shape[-2] < self.group_size:
-            self._tail_k_fp = dequantize_int4_symmetric(new_k[-1][0], new_k[-1][1], self.orig_dim, self.dtype)
-            self._tail_v_fp = dequantize_int4_symmetric(new_v[-1][0], new_v[-1][1], self.orig_dim, self.dtype)
-        else:
-            self._tail_k_fp = None
-            self._tail_v_fp = None
 
     def memory_bytes(self) -> int:
-        """Total byte footprint of packed INT4 payloads and scale tensors."""
+        """Total byte footprint of packed INT4 payloads, scale tensors, and decode buffer."""
         total = 0
         for (kp, ks), (vp, vs) in zip(self._k_chunks, self._v_chunks):
             total += kp.numel() * kp.element_size()
             total += ks.numel() * ks.element_size()
             total += vp.numel() * vp.element_size()
             total += vs.numel() * vs.element_size()
+        if self._decode_k is not None:
+            total += self._decode_k.numel() * self._decode_k.element_size()
+            total += self._decode_v.numel() * self._decode_v.element_size()
         return total
 
     def fp16_equivalent_bytes(self) -> int:

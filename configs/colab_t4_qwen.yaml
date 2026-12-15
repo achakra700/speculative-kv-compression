@@ -8,6 +8,7 @@ models:
   target_model: "Qwen/Qwen2.5-3B"
   device: "cuda"
   dtype: "float16" # Use bfloat16 on L4 / Ampere+ GPUs if desired
+  attn_implementation: "sdpa"
   trust_remote_code: true
 
 speculative:
@@ -28,10 +29,12 @@ kv_cache:
   quant_bits: 4
   per_channel_axis: "channel"
   sink_tokens: 4
-  window_size: 256
-  heavy_hitter_k: 256
+  window_size: 64
+  keep_ratio: 0.30
+  min_budget: 256
+  hybrid_hh_fp16_ratio: 0.15
+  obs_window: 32
   score_decay: 0.98
-  eviction_budget: 516
 
 benchmarks:
   context_lengths: [512, 2048, 4096, 8192]
