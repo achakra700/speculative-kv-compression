@@ -294,8 +294,9 @@ def _prefill_chunked(
             cache=cache,
             output_attentions=output_attentions,
         )
-        _commit_cache(cache, getattr(out, "attentions", None))
         last_logits = out.logits[:, -1, :]
+    # Commit/evict once after the full prompt is prefilled so budget applies to the entire prompt.
+    _commit_cache(cache, getattr(out, "attentions", None))
     assert last_logits is not None
     return last_logits, cache
 

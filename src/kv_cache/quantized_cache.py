@@ -153,7 +153,7 @@ class QuantizedDynamicLayer(CacheLayerMixin):
         self.is_initialized = True
 
     def _quantize_prompt(self, k_fp: torch.Tensor, v_fp: torch.Tensor) -> None:
-        """Quantize prompt KV states once in chunks of ``group_size``."""
+        """Quantize prompt KV states in chunks of ``group_size``."""
         total = k_fp.shape[-2]
         for offset in range(0, total, self.group_size):
             end = min(offset + self.group_size, total)
@@ -161,6 +161,9 @@ class QuantizedDynamicLayer(CacheLayerMixin):
             v_p, v_s, _ = quantize_int4_symmetric(v_fp[:, :, offset:end, :], axis=self.per_channel_axis)
             self._k_chunks.append((k_p, k_s))
             self._v_chunks.append((v_p, v_s))
+
+    def commit(self) -> None:
+        """Freeze quantized prompt chunks after prefill so decode tokens use the FP16 buffer."""
         self._prompt_quantized = True
 
     def _dequantize_all(self) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -303,10 +306,14 @@ class QuantizedKVCache(Cache):
         )
 
     def crop_to_length(self, max_length: int) -> None:
-        """Crop all layers back to ``max_length`` tokens."""
         for layer in self.layers:
             if hasattr(layer, "crop_to_length"):
                 layer.crop_to_length(max_length)
+
+    def commit(self, attentions: Optional[Tuple[torch.Tensor, ...]] = None) -> None:
+        for layer in self.layers:
+            if hasattr(layer, "commit"):
+                layer.commit()
 
     def memory_bytes(self) -> int:
         """Sum allocated INT4 payload + scale bytes across all layers."""

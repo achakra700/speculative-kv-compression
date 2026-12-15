@@ -181,3 +181,37 @@ def test_gpt2_end_to_end_with_quantized_and_sparse_caches() -> None:
     assert s_out.num_generated_tokens == 12
     assert s_target.physical_seq_length(0) <= s_target.budget + 12
     assert s_target.compression_ratio() > 0.9
+
+
+def test_long_context_4096_compression_ratios() -> None:
+    """Verify 4096-token prompt eviction + quantization achieves >=8x (uniform) and >=5x (hybrid)."""
+    torch.manual_seed(0)
+    k = torch.randn(1, 2, 4096, 128, dtype=torch.float16)
+    v = torch.randn(1, 2, 4096, 128, dtype=torch.float16)
+
+    # 1. spec_compressed_kv: 30% retained, all retained tokens in packed INT4.
+    c_uniform = SparseEvictionCache(
+        sink_tokens=4,
+        window_size=64,
+        keep_ratio=0.30,
+        min_budget=256,
+        hybrid_fp16_heavy_hitters=False,
+    )
+    c_uniform.update(k, v, layer_idx=0)
+    c_uniform.commit()
+    assert c_uniform.physical_seq_length(0) == int(4096 * 0.30)
+    assert c_uniform.compression_ratio() >= 8.0, f"Uniform ratio too low: {c_uniform.compression_ratio():.2f}x"
+
+    # 2. spec_adaptive_hybrid: 30% retained, sinks + recent 64 + top 15% HH in FP16, rest INT4.
+    c_hybrid = SparseEvictionCache(
+        sink_tokens=4,
+        window_size=64,
+        keep_ratio=0.30,
+        min_budget=256,
+        hybrid_hh_fp16_ratio=0.15,
+        hybrid_fp16_heavy_hitters=True,
+    )
+    c_hybrid.update(k, v, layer_idx=0)
+    c_hybrid.commit()
+    assert c_hybrid.physical_seq_length(0) == int(4096 * 0.30)
+    assert c_hybrid.compression_ratio() >= 5.0, f"Hybrid ratio too low: {c_hybrid.compression_ratio():.2f}x"
