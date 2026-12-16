@@ -1,0 +1,237 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{algorithm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\begin{document}
+
+\title{Adaptive Speculative Decoding with Hybrid Sparse-Quantized KV-Caches for Long-Context LLM Inference}
+
+\author{\IEEEauthorblockN{Anirban Chakraborty}
+\IEEEauthorblockA{\textit{School of Artificial Intelligence and Data Science} \\
+\textit{Indian Institute of Technology Jodhpur} \\
+Jodhpur, Rajasthan, India \\
+Repository: \url{https://github.com/achakra700/speculative-kv-compression}}
+}
+
+\maketitle
+
+\begin{abstract}
+Autoregressive decoding in Large Language Models (LLMs) is severely bottlenecked by memory bandwidth, particularly at long context lengths where the Key-Value (KV) cache dominates GPU memory capacity and transfer latency. While speculative decoding accelerates generation via parallel draft verification and KV-cache compression shrinks memory footprints via token eviction and quantization, combining the two introduces a distribution mismatch: compressing the target model's KV-cache perturbs its output logits, degrading draft token acceptance rates ($\alpha$). In this work, we investigate the interaction between target-side KV-cache compression and speculative decoding across context lengths from $512$ to $16{,}384$ tokens using a \texttt{Qwen2.5-0.5B} / \texttt{Qwen2.5-3B} model pair on an NVIDIA T4 GPU. We propose \texttt{spec\_adaptive\_hybrid}, which combines pooled observation-window heavy-hitter eviction, mixed-precision FP16/INT4 KV storage, an FP16 active decode buffer, and an entropy-adaptive lookahead controller. Experiments show that our hybrid approach reduces KV-cache memory by $8.39\times$ at $8{,}192$ tokens ($292.46\,\text{MB} \rightarrow 34.59\,\text{MB}$), recovers $2.16\times$ higher acceptance rate over static INT4-sparse compression ($\alpha = 0.480$ vs.\ $0.223$), and cuts WikiText-2 perplexity degradation by $31.5\%$. Finally, Needle-in-a-Haystack evaluations reveal an \emph{acceptance--retrieval decoupling} failure mode: target-side eviction can sustain high speculative acceptance ($\alpha = 0.500$ at $16\text{k}$) while collapsing exact passkey retrieval ($0.00$), motivating draft-only compression and fused packed-attention kernels.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Speculative Decoding, KV-Cache Compression, Quantization, Sparse Attention, Long-Context LLM Inference
+\end{IEEEkeywords}
+
+\section{Introduction}
+Large Language Models generate text sequentially, computing each token conditioned on all preceding tokens. During this autoregressive decode phase, each forward pass reads the entire model weight matrix and cached Key-Value (KV) states from GPU High-Bandwidth Memory (HBM) to produce a single token, rendering inference heavily memory-bandwidth bound. As context lengths scale to $8\text{k}$--$16\text{k}$ tokens and beyond, the KV-cache grows linearly with sequence length and batch size, rapidly exhausting memory on commodity GPUs such as the $16\,\text{GB}$ NVIDIA T4.
+
+Two prominent systems techniques address this bottleneck from orthogonal directions:
+\begin{enumerate}
+    \item \textbf{Speculative Decoding}~\cite{leviathan2023fast,chen2023accelerating} uses a lightweight draft model to propose $k$ candidate tokens autoregressively, verifying all $k$ tokens in a single parallel forward pass of the larger target model via modified rejection sampling.
+    \item \textbf{KV-Cache Compression} reduces memory footprint and HBM traffic by evicting low-importance tokens~\cite{xiao2024efficient,zhang2023h2o,li2024snapkv} and quantizing retained KV tensors to low bit-widths such as INT4~\cite{liu2024kivi,hooper2024kvquant}.
+\end{enumerate}
+
+However, naively applying lossy KV-cache compression to the target verifier breaks a foundational assumption of speculative decoding: that the target model provides an unperturbed reference distribution. When eviction and INT4 quantization distort the target model's next-token probabilities, Kullback--Leibler (KL) divergence between the draft and target models rises, triggering frequent rejections and collapsing speculative speedup.
+
+In this paper, we build a modular PyTorch benchmarking framework to measure and mitigate this coupling. Our primary contributions are:
+\begin{itemize}
+    \item \textbf{Exact Speculative Verification Baseline:} We implement modified rejection sampling from scratch in PyTorch and verify lossless distribution equivalence against standard autoregressive decoding (\texttt{baseline\_ar}), achieving a $1.66\times$ throughput speedup at $8{,}192$ tokens with identical WikiText-2 perplexity ($1.3000$) and $1.00$ Needle-in-a-Haystack accuracy up to $16{,}384$ tokens.
+    \item \textbf{Hybrid Sparse-Quantized KV-Cache with Active Decode Buffer:} We design a proportional SnapKV-style eviction policy paired with mixed-precision storage (retaining attention sinks, a local sliding window, and top-$15\%$ heavy hitters in FP16 while packing remaining tokens to INT4) and an FP16 trailing decode buffer that avoids per-step re-quantization.
+    \item \textbf{Entropy-Adaptive Speculation Horizon:} We introduce a dynamic lookahead controller that modulates draft length $k$ using draft Shannon entropy, improving acceptance rate at $8{,}192$ tokens from $0.223$ to $0.480$ ($2.16\times$) and reducing perplexity penalty by $31.5\%$.
+    \item \textbf{Empirical Diagnosis of Systems and Retrieval Bottlenecks:} We quantify both the unfused PyTorch INT4 dequantization overhead and an \emph{acceptance--retrieval decoupling} phenomenon on Needle-in-a-Haystack tasks, providing concrete design guidelines for memory-constrained inference.
+\end{itemize}
+
+\section{Related Work}
+\textbf{Speculative Decoding.} Leviathan et al.~\cite{leviathan2023fast} and Chen et al.~\cite{chen2023accelerating} formalized draft-and-verify speculative sampling, proving that modified rejection sampling preserves the exact output distribution of the target LLM. Subsequent work explored self-speculation, tree-structured verification, and dynamic draft lengths~\cite{liu2024online} to reduce wasted draft compute when draft uncertainty spikes.
+
+\textbf{KV-Cache Eviction and Quantization.} StreamingLLM~\cite{xiao2024efficient} demonstrated that retaining initial ``attention sink'' tokens alongside a sliding local window stabilizes long-sequence generation. Heavy-Hitter Oracle (H2O)~\cite{zhang2023h2o} and SnapKV~\cite{li2024snapkv} showed that a small subset of prompt tokens captures most attention mass, using observation-window pooling to preserve contiguous spans. Orthogonal to eviction, KIVI~\cite{liu2024kivi} and KVQuant~\cite{hooper2024kvquant} compress KV tensors to sub-4-bit precision via per-channel/per-token scaling. Our work examines the compound effect when both sparse eviction and INT4 quantization are placed inside the target verifier of a speculative decoding loop.
+
+\section{Methodology}
+
+\subsection{Exact Modified Rejection Sampling}
+Given a prefix $x_{1:t}$, a draft model $M_q$ generates $k$ candidate tokens $\tilde{x}_{t+1}, \dots, \tilde{x}_{t+k}$ with conditional distributions $q_i(x) = P_{M_q}(x \mid x_{1:t}, \tilde{x}_{t+1:t+i-1})$. The target model $M_p$ evaluates all $k+1$ positions in parallel, yielding target distributions $p_i(x)$. For each position $i \in \{1, \dots, k\}$, candidate $\tilde{x}_{t+i}$ is accepted with probability:
+\begin{equation}
+    \alpha_i = \min\left(1, \frac{p_i(\tilde{x}_{t+i})}{q_i(\tilde{x}_{t+i})}\right).
+\end{equation}
+If $\tilde{x}_{t+i}$ is rejected at the first rejection index $r$, all subsequent draft tokens $\tilde{x}_{t+r+1:t+k}$ are discarded, and a replacement token $x_{t+r}$ is sampled from the normalized residual distribution:
+\begin{equation}
+    p_{\text{res}}(x) = \frac{\max\bigl(0,\, p_r(x) - q_r(x)\bigr)}{\sum_{x' \in \mathcal{V}} \max\bigl(0,\, p_r(x') - q_r(x')\bigr)}.
+\end{equation}
+If all $k$ candidates are accepted, an additional bonus token $x_{t+k+1} \sim p_{k+1}(x)$ is sampled directly from the target model's final logit distribution. When $M_p$ operates over an uncompressed FP16 KV-cache, this procedure preserves the exact marginal distribution of $M_p$.
+
+\subsection{Proportional Hybrid Sparse-Quantized KV-Cache}
+To bound KV-cache memory across long prompts of length $L$, we apply a proportional retention budget $B = \max(256, \lfloor \rho L \rfloor)$ with retention ratio $\rho = 0.30$ immediately after prefill, while keeping PyTorch's scaled dot-product attention (\texttt{sdpa}) active during prefill:
+\begin{enumerate}
+    \item \textbf{Protected Sinks and Recent Window:} We unconditionally retain the first $S = 4$ attention sink tokens~\cite{xiao2024efficient} and the most recent $W = 64$ prompt tokens.
+    \item \textbf{Pooled Observation-Window Heavy Hitters:} Using the final $O = 32$ prompt query vectors $Q_{\text{obs}}$, we compute grouped-query attention scores $A = \text{softmax}(Q_{\text{obs}} K^\top / \sqrt{d_h})$ and apply 1D average pooling ($\text{kernel\_size}=7, \text{padding}=3$)~\cite{li2024snapkv} along the key sequence dimension to avoid fragmenting multi-token spans. The top $B - S - W$ indices are retained.
+    \item \textbf{Mixed-Precision Storage \& Active Decode Buffer:} In \texttt{spec\_compressed\_kv}, all non-sink/window retained keys and values are packed into symmetric per-channel INT4 (\texttt{uint8}, two 4-bit values per byte). In \texttt{spec\_adaptive\_hybrid}, the top $15\%$ highest-scoring heavy-hitter tokens remain in FP16 alongside the sinks and recent window, while the remaining retained tokens are packed into INT4. Newly generated decode tokens are appended to a lightweight FP16 trailing buffer so verification steps do not re-pack tensors in Python loops.
+\end{enumerate}
+
+\subsection{Entropy-Adaptive Speculation Horizon}
+Under a compressed target KV-cache, rigid lookahead ($k = 5$) wastes target verification compute when the draft model enters high-uncertainty regions. At each speculation round, we compute the Shannon entropy of the draft distribution $H(q_1) = -\sum_{x \in \mathcal{V}} q_1(x)\log q_1(x)$ and adapt $k \in [k_{\min}, k_{\max}]$ inversely with normalized entropy:
+\begin{equation}
+    k = \text{clip}\left(\left\lfloor k_{\max} - \gamma \frac{H(q_1)}{H_{\text{ref}}} \right\rfloor,\, k_{\min},\, k_{\max}\right),
+\end{equation}
+where $k_{\min}=2$, $k_{\max}=8$, $H_{\text{ref}}=3.0$, and $\gamma$ scales lookahead reduction when draft uncertainty rises.
+
+\section{Experimental Setup}
+\textbf{Hardware and Software.} All experiments were executed on a single NVIDIA Tesla T4 GPU ($16\,\text{GB}$ GDDR6 VRAM, Turing architecture) using PyTorch with \texttt{float16} precision and \texttt{attn\_implementation="sdpa"}. Wall-clock timings use explicit \texttt{torch.cuda.synchronize()} barriers after untimed warmup passes.
+
+\textbf{Models and Baselines.} We evaluate \texttt{Qwen/Qwen2.5-0.5B} as the draft model and \texttt{Qwen/Qwen2.5-3B} as the target model~\cite{qwen25} across four configurations:
+\begin{itemize}
+    \item \texttt{baseline\_ar}: Standard autoregressive decoding on \texttt{Qwen2.5-3B} with uncompressed FP16 KV-cache.
+    \item \texttt{spec\_fp16}: Exact speculative decoding ($k=5$) with uncompressed FP16 KV-cache.
+    \item \texttt{spec\_compressed\_kv}: Speculative decoding ($k=5$) with proportional eviction ($\rho=0.30$) and uniform INT4 KV quantization.
+    \item \texttt{spec\_adaptive\_hybrid}: Speculative decoding with entropy-adaptive $k$, proportional eviction ($\rho=0.30$), mixed FP16/INT4 KV storage, and an FP16 active decode buffer.
+\end{itemize}
+
+\textbf{Benchmarks.} We measure Time-To-First-Token (TTFT), Inter-Token Latency (ITL), throughput (tokens/s), peak allocated VRAM, KV-cache memory footprint, mean acceptance rate ($\alpha$), and forward KL divergence $D_{\text{KL}}(p \,\|\, q)$ across context lengths $\{512, 2048, 4096, 8192\}$ over $5$ random seeds. Language modeling quality is evaluated via WikiText-2~\cite{merity2017pointer} perplexity ($1{,}759$ tokens), and long-context retrieval is tested via Needle-in-a-Haystack (NIAH) passkey retrieval across $\{2048, 8192, 16384\}$ tokens ($5$ trials per length).
+
+\section{Results and Analysis}
+
+\begin{table*}[t]
+\centering
+\caption{End-to-End Inference Performance on NVIDIA T4 ($16\,\text{GB}$) Across Context Lengths (Mean $\pm$ Std over 5 Trials)}
+\label{tab:main_results}
+\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{llcccccccc}
+\toprule
+\textbf{Ctx} & \textbf{Method} & \textbf{TTFT (ms)} & \textbf{ITL (ms)} & \textbf{Tok/s} & \textbf{Peak VRAM (MB)} & \textbf{KV Cache (MB)} & \textbf{Comp.} & \textbf{Accept ($\alpha$)} & \textbf{KL Div.} \\
+\midrule
+\multirow{4}{*}{512}
+ & \texttt{baseline\_ar}          & $222.6 \pm 20.6$  & $49.3 \pm 1.0$   & $19.74 \pm 0.44$ & $7027.3$ & $22.46$  & $1.00\times$  & $1.000 \pm 0.000$ & $0.000$ \\
+ & \texttt{spec\_fp16}            & $490.8 \pm 18.3$  & $\mathbf{32.7 \pm 0.6}$ & $\mathbf{27.57 \pm 0.47}$ & $7168.2$ & $22.46$  & $1.00\times$  & $1.000 \pm 0.000$ & $0.005$ \\
+ & \texttt{spec\_compressed\_kv}  & $997.4 \pm 68.3$  & $105.1 \pm 8.5$  & $7.50 \pm 0.85$  & $7148.3$ & $\mathbf{4.50}$ & $\mathbf{5.04\times}$ & $0.728 \pm 0.028$ & $1.753$ \\
+ & \texttt{spec\_adaptive\_hybrid}& $990.2 \pm 21.5$  & $94.4 \pm 19.4$  & $8.61 \pm 0.78$  & $7150.9$ & $7.68$   & $2.81\times$  & $0.830 \pm 0.134$ & $0.821$ \\
+\midrule
+\multirow{4}{*}{2048}
+ & \texttt{baseline\_ar}          & $980.3 \pm 42.3$  & $52.4 \pm 0.5$   & $16.77 \pm 0.22$ & $7218.0$ & $76.46$  & $1.00\times$  & $1.000 \pm 0.000$ & $0.000$ \\
+ & \texttt{spec\_fp16}            & $1420.6 \pm 21.8$ & $\mathbf{33.7 \pm 1.9}$ & $\mathbf{22.46 \pm 0.86}$ & $7388.6$ & $76.46$  & $1.00\times$  & $0.956 \pm 0.061$ & $0.018$ \\
+ & \texttt{spec\_compressed\_kv}  & $3658.9 \pm 38.0$ & $256.9 \pm 154.6$& $1.82 \pm 1.51$  & $7305.0$ & $\mathbf{7.31}$ & $\mathbf{10.86\times}$& $0.479 \pm 0.401$ & $3.489$ \\
+ & \texttt{spec\_adaptive\_hybrid}& $3606.9 \pm 78.6$ & $163.9 \pm 149.7$& $2.42 \pm 1.21$  & $7309.0$ & $11.85$  & $6.43\times$  & $0.758 \pm 0.145$ & $1.496$ \\
+\midrule
+\multirow{4}{*}{4096}
+ & \texttt{baseline\_ar}          & $2100.9 \pm 77.6$ & $77.0 \pm 0.4$   & $10.77 \pm 0.12$ & $7290.2$ & $148.46$ & $1.00\times$  & $1.000 \pm 0.000$ & $0.000$ \\
+ & \texttt{spec\_fp16}            & $2874.8 \pm 50.3$ & $\mathbf{35.3 \pm 2.3}$ & $\mathbf{17.42 \pm 0.70}$ & $7484.9$ & $148.46$ & $1.00\times$  & $0.950 \pm 0.069$ & $0.021$ \\
+ & \texttt{spec\_compressed\_kv}  & $8133.5 \pm 35.8$ & $490.0 \pm 475.8$& $0.82 \pm 0.59$  & $7317.3$ & $\mathbf{13.56}$& $\mathbf{11.10\times}$& $0.382 \pm 0.231$ & $2.323$ \\
+ & \texttt{spec\_adaptive\_hybrid}& $8029.7 \pm 61.2$ & $222.6 \pm 304.9$& $0.72 \pm 0.82$  & $7323.7$ & $18.93$  & $7.77\times$  & $0.298 \pm 0.409$ & $5.291$ \\
+\midrule
+\multirow{4}{*}{8192}
+ & \texttt{baseline\_ar}          & $4617.7 \pm 124.7$& $121.2 \pm 0.4$  & $6.40 \pm 0.06$  & $7504.0$ & $292.46$ & $1.00\times$  & $1.000 \pm 0.000$ & $0.000$ \\
+ & \texttt{spec\_fp16}            & $6410.0 \pm 47.6$ & $\mathbf{44.3 \pm 1.4}$ & $\mathbf{10.64 \pm 0.18}$ & $7687.1$ & $292.46$ & $1.00\times$  & $0.968 \pm 0.043$ & $0.016$ \\
+ & \texttt{spec\_compressed\_kv}  & $20440.1 \pm 130.4$& $547.1 \pm 749.1$& $0.29 \pm 0.33$  & $\mathbf{7447.0}$ & $\mathbf{23.45}$& $\mathbf{12.45\times}$& $0.223 \pm 0.305$ & $5.933$ \\
+ & \texttt{spec\_adaptive\_hybrid}& $20291.7 \pm 280.3$& $557.7 \pm 509.5$& $0.52 \pm 0.44$  & $\mathbf{7447.0}$ & $34.59$  & $8.39\times$  & $0.480 \pm 0.445$ & $3.639$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Throughput Speedup and Memory Scaling}
+Table~\ref{tab:main_results} summarizes end-to-end latency, memory consumption, and speculative acceptance across context lengths. Without KV compression, \texttt{spec\_fp16} consistently outperforms \texttt{baseline\_ar} in decode latency across all sequence lengths, reducing ITL at $8{,}192$ tokens from $121.2\,\text{ms}$ to $44.3\,\text{ms}$ ($2.74\times$ lower ITL) and increasing overall throughput from $6.40$ to $10.64\,\text{tok/s}$ ($1.66\times$ speedup) while maintaining an acceptance rate of $\alpha = 0.968$.
+
+When KV compression is enabled, memory savings scale substantially with context length (Fig.~\ref{fig:vram}). At $8{,}192$ tokens, \texttt{spec\_adaptive\_hybrid} compresses the KV-cache by $8.39\times$ ($292.46\,\text{MB} \rightarrow 34.59\,\text{MB}$, an $88.2\%$ reduction), while \texttt{spec\_compressed\_kv} achieves $12.45\times$ compression ($23.45\,\text{MB}$). Notably, at $8\text{k}$ context, both compressed variants reduce total peak GPU VRAM below the single-model autoregressive baseline ($7447.0\,\text{MB}$ vs.\ $7504.0\,\text{MB}$) and save $240.1\,\text{MB}$ relative to \texttt{spec\_fp16}, offsetting the memory overhead of hosting the $0.5\text{B}$ draft model.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{../results/colab_t4_qwen/plots/vram_vs_context.png}
+\caption{KV-cache and peak GPU VRAM scaling across context lengths on an NVIDIA T4 ($16\,\text{GB}$). Hybrid FP16/INT4 compression reduces $8\text{k}$ KV memory by $88.2\%$.}
+\label{fig:vram}
+\end{figure}
+
+\subsection{Acceptance-Rate Recovery and Perplexity Trade-Off}
+Uniform INT4 quantization plus eviction (\texttt{spec\_compressed\_kv}) causes severe logit drift as context grows: forward KL divergence increases from $1.753$ at $512$ tokens to $5.933$ at $8{,}192$ tokens, driving acceptance rate down from $0.728$ to $0.223$ (Fig.~\ref{fig:acceptance}). Retaining the top $15\%$ heavy hitters in FP16 alongside entropy-adaptive lookahead (\texttt{spec\_adaptive\_hybrid}) mitigates this collapse:
+\begin{itemize}
+    \item At $2{,}048$ tokens, acceptance rate rises from $0.479$ to $0.758$ ($+58.2\%$) as KL divergence drops from $3.489$ to $1.496$.
+    \item At $8{,}192$ tokens, acceptance rate more than doubles from $0.223$ to $0.480$ ($2.16\times$ recovery), increasing end-to-end throughput by $1.79\times$ ($0.52$ vs.\ $0.29\,\text{tok/s}$) over static compression.
+    \item At $4{,}096$ tokens, high variance across seeds ($\alpha = 0.298 \pm 0.409$) indicates sensitivity to prompt structure when heavy-hitter attention mass is dispersed.
+\end{itemize}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{../results/colab_t4_qwen/plots/acceptance_vs_compression.png}
+\caption{Draft token acceptance rate ($\alpha$) versus KV-cache compression ratio. Mixed-precision heavy-hitter retention and adaptive lookahead recover substantial acceptance at $6\times$--$8.4\times$ compression.}
+\label{fig:acceptance}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{WikiText-2 Perplexity Evaluation ($1{,}759$ Tokens)}
+\label{tab:perplexity}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Baseline} & \textbf{Perplexity ($\downarrow$)} & \textbf{Mean NLL ($\downarrow$)} & \textbf{Comp. Ratio} \\
+\midrule
+\texttt{baseline\_ar}           & $1.3000$ & $0.2623$ & $1.00\times$ \\
+\texttt{spec\_fp16}             & $1.3000$ & $0.2623$ & $1.00\times$ \\
+\texttt{spec\_compressed\_kv}   & $1.4996$ & $0.4052$ & $1.86\times$ \\
+\texttt{spec\_adaptive\_hybrid} & $\mathbf{1.4367}$ & $\mathbf{0.3623}$ & $1.72\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:perplexity} confirms that \texttt{spec\_fp16} reproduces \texttt{baseline\_ar} perplexity identically ($1.3000$). Under compression, \texttt{spec\_adaptive\_hybrid} achieves a perplexity of $1.4367$ compared to $1.4996$ for \texttt{spec\_compressed\_kv}, recovering $31.5\%$ of the NLL degradation introduced by uniform compression.
+
+\subsection{Acceptance--Retrieval Decoupling on Needle-in-a-Haystack}
+Table~\ref{tab:niah} evaluates exact passkey retrieval across $2\text{k}$, $8\text{k}$, and $16\text{k}$ contexts. While \texttt{baseline\_ar} and \texttt{spec\_fp16} achieve $1.00$ retrieval accuracy across all lengths, both compressed baselines score $0.00$ despite achieving $7.30\times$--$13.16\times$ compression.
+
+\begin{table}[t]
+\centering
+\caption{Needle-in-a-Haystack Passkey Retrieval Accuracy (5 Trials/Length)}
+\label{tab:niah}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llccc}
+\toprule
+\textbf{Ctx} & \textbf{Baseline} & \textbf{Accuracy ($\uparrow$)} & \textbf{Mean $\alpha$} & \textbf{Comp. Ratio} \\
+\midrule
+\multirow{4}{*}{2048}
+ & \texttt{baseline\_ar}           & $1.00$ & $1.000$ & $1.00\times$ \\
+ & \texttt{spec\_fp16}             & $1.00$ & $0.467$ & $1.00\times$ \\
+ & \texttt{spec\_compressed\_kv}   & $0.00$ & $0.326$ & $12.19\times$ \\
+ & \texttt{spec\_adaptive\_hybrid} & $0.00$ & $0.468$ & $7.30\times$ \\
+\midrule
+\multirow{4}{*}{8192}
+ & \texttt{baseline\_ar}           & $1.00$ & $1.000$ & $1.00\times$ \\
+ & \texttt{spec\_fp16}             & $1.00$ & $0.467$ & $1.00\times$ \\
+ & \texttt{spec\_compressed\_kv}   & $0.00$ & $0.405$ & $13.08\times$ \\
+ & \texttt{spec\_adaptive\_hybrid} & $0.00$ & $0.489$ & $8.65\times$ \\
+\midrule
+\multirow{4}{*}{16384}
+ & \texttt{baseline\_ar}           & $1.00$ & $1.000$ & $1.00\times$ \\
+ & \texttt{spec\_fp16}             & $1.00$ & $0.467$ & $1.00\times$ \\
+ & \texttt{spec\_compressed\_kv}   & $0.00$ & $0.400$ & $13.16\times$ \\
+ & \texttt{spec\_adaptive\_hybrid} & $0.00$ & $0.500$ & $8.92\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Notably, at $16{,}384$ tokens, \texttt{spec\_adaptive\_hybrid} attains a higher mean acceptance rate ($\alpha = 0.500$) than lossless \texttt{spec\_fp16} ($\alpha = 0.467$) while failing every retrieval trial. We term this phenomenon \emph{acceptance--retrieval decoupling}: when aggressive target-side eviction ($\rho = 0.30$) discards an isolated factual span (the passkey) buried inside haystack distractor text, the target model's posterior collapses toward high-probability generic continuations. Because the smaller draft model naturally favors those same generic continuations, draft--target agreement increases even though factual fidelity is lost. Consequently, draft acceptance rate alone is an insufficient proxy for downstream task accuracy when the target verifier itself is compressed.
+
+\subsection{Systems Overhead and Implementation Limitations}
+As shown in Fig.~\ref{fig:latency}, pure-PyTorch INT4 unpacking and per-layer cache reconstruction introduce substantial host and kernel-launch overhead ($557.7\,\text{ms}$ ITL at $8\text{k}$ vs.\ $44.3\,\text{ms}$ for native cuBLAS/SDPA FP16). Realizing wall-clock speedups proportional to the $8.39\times$ HBM bandwidth savings requires custom fused Triton or CUDA attention kernels that perform on-the-fly INT4 dequantization inside SRAM without materializing intermediate FP16 KV tensors.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.95\columnwidth]{../results/colab_t4_qwen/plots/latency_vs_context.png}
+\caption{Inter-Token Latency (ITL) vs.\ context length. Uncompressed \texttt{spec\_fp16} achieves a $2.74\times$ ITL reduction over \texttt{baseline\_ar} at $8\text{k}$, whereas unfused PyTorch INT4 unpacking incurs dequantization overhead.}
+\label{fig:latency}
+\end{figure}
+
+\section{Conclusion and Future Work}
+We presented an empirical and systems investigation of speculative decoding paired with hybrid sparse-quantized KV-caches on memory-constrained GPU hardware. Our hybrid architecture compresses $8\text{k}$ KV-caches by $8.39\times$, more than doubles draft token acceptance rates relative to uniform INT4-sparse compression, and cuts WikiText-2 perplexity degradation by $31.5\%$. At the same time, our Needle-in-a-Haystack analysis exposes acceptance--retrieval decoupling under target-side eviction. In future work, we plan to (1) implement fused Triton INT4/FP16 mixed-precision attention kernels to eliminate dequantization latency, and (2) evaluate asymmetric architectures that compress only the draft model's KV-cache while keeping the target verifier lossless for retrieval-critical workloads.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

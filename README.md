@@ -60,6 +60,10 @@ This repository investigates how **INT4 KV-cache quantization** and **sparse tok
 ![VRAM vs Context](results/colab_t4_qwen/plots/vram_vs_context.png)
 ![Acceptance vs Compression](results/colab_t4_qwen/plots/acceptance_vs_compression.png)
 
+## Technical Report
+
+The full IEEEtran LaTeX manuscript and BibTeX references are available in [paper/main.tex](paper/main.tex) and [paper/references.bib](paper/references.bib).
+
 ## Running Locally
 
 ```bash
