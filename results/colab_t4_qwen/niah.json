@@ -1,0 +1,98 @@
+[
+  {
+    "baseline": "baseline_ar",
+    "context_length": 2048,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 1.0,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_fp16",
+    "context_length": 2048,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4666666666666667,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_compressed_kv",
+    "context_length": 2048,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.32622222222222225,
+    "compression_ratio": 12.187214909022213
+  },
+  {
+    "baseline": "spec_adaptive_hybrid",
+    "context_length": 2048,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4682142857142857,
+    "compression_ratio": 7.30006510444918
+  },
+  {
+    "baseline": "baseline_ar",
+    "context_length": 8192,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 1.0,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_fp16",
+    "context_length": 8192,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4666666666666667,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_compressed_kv",
+    "context_length": 8192,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4053333333333334,
+    "compression_ratio": 13.07776932382296
+  },
+  {
+    "baseline": "spec_adaptive_hybrid",
+    "context_length": 8192,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4892857142857142,
+    "compression_ratio": 8.654293872208815
+  },
+  {
+    "baseline": "baseline_ar",
+    "context_length": 16384,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 1.0,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_fp16",
+    "context_length": 16384,
+    "accuracy": 1.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4666666666666667,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_compressed_kv",
+    "context_length": 16384,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.4003921568627451,
+    "compression_ratio": 13.159060036649697
+  },
+  {
+    "baseline": "spec_adaptive_hybrid",
+    "context_length": 16384,
+    "accuracy": 0.0,
+    "num_trials": 5,
+    "mean_acceptance_rate": 0.5,
+    "compression_ratio": 8.919512964440685
+  }
+]

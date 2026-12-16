@@ -1,0 +1,30 @@
+[
+  {
+    "baseline": "baseline_ar",
+    "perplexity": 1.299976599743697,
+    "mean_nll": 0.2623462641083293,
+    "num_tokens_evaluated": 1759,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_fp16",
+    "perplexity": 1.299976599743697,
+    "mean_nll": 0.2623462641083293,
+    "num_tokens_evaluated": 1759,
+    "compression_ratio": 1.0
+  },
+  {
+    "baseline": "spec_compressed_kv",
+    "perplexity": 1.4995978728647243,
+    "mean_nll": 0.4051969874101718,
+    "num_tokens_evaluated": 1759,
+    "compression_ratio": 1.8579350409294957
+  },
+  {
+    "baseline": "spec_adaptive_hybrid",
+    "perplexity": 1.436663693976646,
+    "mean_nll": 0.36232354628761904,
+    "num_tokens_evaluated": 1759,
+    "compression_ratio": 1.7240872335211959
+  }
+]
