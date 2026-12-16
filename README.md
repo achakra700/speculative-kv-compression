@@ -1,46 +1,36 @@
-# Speculative Decoding & Hybrid KV-Cache Compression
+# Speculative Decoding with Hybrid KV-Cache Compression
 
-**Technical Report:** [paper/main.pdf](paper/main.pdf) ([LaTeX source](paper/main.tex)) | **Benchmark Results:** [results/](results/)
+Code and benchmark results for my project on combining speculative decoding with INT4 KV-cache quantization and sparse token eviction (`Qwen2.5-0.5B` draft + `Qwen2.5-3B` target on a 16GB T4).
 
-This repository investigates how **INT4 KV-cache quantization** and **sparse token eviction (Attention Sinks + Heavy-Hitters)** affect the token acceptance rate ($\alpha$) of **speculative decoding**, and whether an **entropy-adaptive lookahead policy** can recover decode speed without hurting output quality.
+- Paper: [paper/main.pdf](paper/main.pdf) ([LaTeX](paper/main.tex))
+- Raw logs & tables: [results/](results/)
 
-## Key Empirical Results (NVIDIA T4 16GB)
+## What's in here
 
-Evaluated on `Qwen/Qwen2.5-0.5B` (draft) and `Qwen/Qwen2.5-3B` (target) in `float16` across 512–16,384 tokens:
+The goal was to see what happens to speculative decoding acceptance rate ($\alpha$) when the target model's KV-cache is compressed, and whether keeping heavy-hitters in FP16 + adapting the lookahead length $k$ helps recover speed.
 
-- **KV-Cache Compression (8,192 tokens):** `spec_adaptive_hybrid` reduces KV-cache memory by **8.39x** ($292.46\,\text{MB} \rightarrow 34.59\,\text{MB}$, an 88.2% reduction), lowering total peak GPU VRAM below `baseline_ar` ($7447.0\,\text{MB}$ vs. $7504.0\,\text{MB}$).
-- **Acceptance-Rate Recovery:** Retaining the top 15% Heavy-Hitters in FP16 with entropy-adaptive lookahead recovers **2.16x** higher acceptance rate over static INT4-sparse compression at 8,192 tokens ($\alpha = 0.480$ vs. $0.223$).
-- **WikiText-2 Perplexity:** `spec_adaptive_hybrid` (`1.4367`) cuts perplexity degradation by **31.5%** relative to `spec_compressed_kv` (`1.4996`), compared to `1.3000` for `baseline_ar` / `spec_fp16`.
-- **Needle-in-a-Haystack (16k):** `baseline_ar` and `spec_fp16` achieve **1.00** retrieval accuracy up to 16,384 tokens, whereas target-side eviction exhibits *acceptance–retrieval decoupling* ($\alpha = 0.500$ at 16k despite `0.00` passkey retrieval).
+Main takeaways from the T4 runs (`results/colab_t4_qwen/`):
+- At 8,192 tokens, `spec_adaptive_hybrid` cuts KV-cache size by **8.39x** (292.46 MB to 34.59 MB) and keeps total peak VRAM slightly lower than single-model `baseline_ar` (7447 MB vs. 7504 MB).
+- Keeping the top 15% heavy-hitters in FP16 and adapting $k$ raises $\alpha$ at 8k from `0.223` (`spec_compressed_kv`) to `0.480`, and lowers WikiText-2 perplexity from `1.500` to `1.437` (baseline is `1.300`).
+- On 16k Needle-in-a-Haystack, `baseline_ar` and `spec_fp16` both get `1.00` accuracy, while target-side eviction drops passkey retrieval to `0.00` even though $\alpha$ stays around `0.50`—the target model forgets the needle and falls back to generic text that the draft model also agrees with.
 
 ![Latency vs Context](results/colab_t4_qwen/plots/latency_vs_context.png)
 ![VRAM vs Context](results/colab_t4_qwen/plots/vram_vs_context.png)
 ![Acceptance vs Compression](results/colab_t4_qwen/plots/acceptance_vs_compression.png)
 
-## Method
+## Layout
 
-1. **Exact Modified Rejection Sampling** (`src/speculative/rejection_sampling.py`):
-   Accepts draft token $x_i \sim q_i$ with probability $\min(1, p_i(x_i)/q_i(x_i))$ and resamples from $\max(0, p_i - q_i)$ on rejection.
-2. **Per-Channel Symmetric INT4 Quantization** (`src/kv_cache/quantized_cache.py`):
-   Quantizes KV chunks with per-channel scales $s = \max |X| / 7$ and packs two 4-bit values per `uint8` byte.
-3. **Hybrid Sparse Eviction** (`src/kv_cache/sparse_eviction.py`):
-   Retains $S=4$ Attention Sinks, top-$K$ Heavy-Hitters (SnapKV observation-window pooling), and $W=64$ recent window tokens within $\max(256, \lfloor 0.30 L \rfloor)$.
-4. **Adaptive Lookahead** (`src/speculative/adaptive_lookahead.py`):
-   Dynamically adjusts lookahead $k \in [k_{\min}, k_{\max}]$ from draft entropy $H(q)$ and KL divergence $D_{\mathrm{KL}}(p \| q)$.
-
-## Repository Structure
-
-- `configs/` — `debug_cpu.yaml` (`gpt2` CPU) and `colab_t4_qwen.yaml` (`Qwen2.5-0.5B` / `3B` T4 GPU)
-- `src/speculative/` — `rejection_sampling.py`, `adaptive_lookahead.py`
-- `src/kv_cache/` — `quantized_cache.py`, `sparse_eviction.py`
+- `configs/` — `debug_cpu.yaml` (`gpt2` on CPU) and `colab_t4_qwen.yaml` (`Qwen2.5-0.5B` / `3B` on T4)
+- `src/speculative/` — `rejection_sampling.py` (exact modified rejection sampling from scratch) and `adaptive_lookahead.py`
+- `src/kv_cache/` — `quantized_cache.py` (packed INT4) and `sparse_eviction.py` (sinks + SnapKV observation window + local window)
 - `src/benchmarks/` — `profiler.py`, `eval_perplexity.py`, `plot_results.py`
-- `scripts/run_experiments.py` — Unified CLI for all 4 baselines
-- `tests/` — Unit tests for greedy equivalence, INT4 quantization, eviction, and adaptive lookahead
-- `notebooks/colab_runner.ipynb` — Google Colab T4/L4 execution notebook
-- `paper/` — IEEEtran technical report (`main.tex`, `references.bib`, `main.pdf`)
-- `results/` — Raw JSON logs, summary CSV tables (`results/tables/`), and plots
+- `scripts/run_experiments.py` — CLI entry point for all 4 baselines
+- `tests/` — unit tests for greedy equivalence, quantization/eviction, and lookahead
+- `notebooks/colab_runner.ipynb` — Colab notebook for T4/L4 runs
+- `paper/` — IEEEtran source and compiled PDF
+- `results/` — JSON logs, CSV tables (`results/tables/`), and plots
 
-## Quickstart / Reproducibility
+## Setup & Running
 
 ```bash
 pip install -r requirements.txt
@@ -48,7 +38,7 @@ pytest -v
 python scripts/run_experiments.py --config configs/debug_cpu.yaml
 ```
 
-For full T4/L4 GPU benchmarks:
+For the Qwen2.5 T4 benchmark:
 
 ```bash
 python scripts/run_experiments.py --config configs/colab_t4_qwen.yaml
